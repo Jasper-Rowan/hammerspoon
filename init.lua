@@ -176,29 +176,5 @@ hs.hotkey.bind({"ctrl", "alt", "cmd"}, "R", function()
     hs.reload()
 end)
 
--- ─── BM307 button diagnostic — 30-second timeout, other buttons only ───
--- Only watches "other" buttons (3+), never touches left/right click.
--- Auto-stops after 30 seconds.
-local diagWatcher = hs.eventtap.new(
-    { hs.eventtap.event.types.otherMouseDown },
-    function(event)
-        local btn = event:getIntegerValueField(
-            hs.eventtap.event.fields.mouseEventButtonNumber
-        )
-        local msg = "BM307 button: " .. btn
-        hs.alert.show(msg, 3)
-        print(msg)
-        return false
-    end
-)
-diagWatcher:start()
-hs.alert.show("BM307 diagnostic ON — click side/DPI buttons (30s)", 4)
-
-hs.timer.doAfter(30, function()
-    diagWatcher:stop()
-    hs.alert.show("BM307 diagnostic OFF", 2)
-    print("BM307 diagnostic stopped")
-end)
-
 -- ─── Startup notification ───
 hs.alert.show("Hammerspoon tiling loaded ✓")

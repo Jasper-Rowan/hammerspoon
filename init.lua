@@ -176,5 +176,23 @@ hs.hotkey.bind({"ctrl", "alt", "cmd"}, "R", function()
     hs.reload()
 end)
 
+-- ─── SuperWhisper: BM307 side buttons → Ctrl+Space ───
+-- BM307's side buttons both map to middle click (button 2) at the Bluetooth level.
+-- Note: scroll wheel click (also button 2) will also trigger this.
+local superwhisperWatcher = hs.eventtap.new(
+    { hs.eventtap.event.types.otherMouseDown },
+    function(event)
+        local btn = event:getIntegerValueField(
+            hs.eventtap.event.fields.mouseEventButtonNumber
+        )
+        if btn == 2 then
+            hs.eventtap.keyStroke({"ctrl"}, "space")
+            return true
+        end
+        return false
+    end
+)
+superwhisperWatcher:start()
+
 -- ─── Startup notification ───
-hs.alert.show("Hammerspoon tiling loaded ✓")
+hs.alert.show("Hammerspoon loaded ✓")

@@ -16,74 +16,95 @@ local function windowsOnCurrentScreen()
     return wins
 end
 
--- ─── Grid dimensions based on window count ───
-local function gridDims(count)
-    if count == 1 then return 1, 1
-    elseif count == 2 then return 2, 1
-    elseif count <= 4 then return 2, 2
-    elseif count <= 6 then return 3, 2
-    elseif count <= 9 then return 3, 3
-    else
-        local cols = math.ceil(math.sqrt(count))
-        return cols, math.ceil(count / cols)
-    end
-end
-
--- ─── Snap windows to nearest grid cell based on current position ───
--- Returns a table of { winId → {x,y,w,h} } representing where windows landed.
-local function snapToGrid(wins, screenFrame, cols, rows)
-    local cellW = screenFrame.w / cols
-    local cellH = screenFrame.h / rows
-
-    local cells = {}
+-- ─── Build a uniform cols×rows grid of tile rects ───
+local function buildGrid(cols, rows, sf)
+    local tiles = {}
+    local cellW = sf.w / cols
+    local cellH = sf.h / rows
     for r = 0, rows - 1 do
         for c = 0, cols - 1 do
-            table.insert(cells, {
-                col = c, row = r,
-                cx = screenFrame.x + c * cellW + cellW / 2,
-                cy = screenFrame.y + r * cellH + cellH / 2,
-            })
+            table.insert(tiles, hs.geometry.rect(
+                sf.x + c * cellW, sf.y + r * cellH, cellW, cellH
+            ))
         end
     end
+    return tiles
+end
 
+-- ─── Compute a list of tile rects that exactly cover the screen ───
+-- Uses a uniform grid when count factors cleanly (2, 4, 6, 8, 9, 12, …);
+-- otherwise falls back to a master-stack 2-column split (floor(n/2) | ceil(n/2)).
+-- This guarantees zero unused screen space for any window count.
+local function computeTiles(count, sf)
+    if count <= 0 then return {} end
+    if count == 1 then return buildGrid(1, 1, sf) end
+    if count == 2 then return buildGrid(2, 1, sf) end
+
+    local bestCols, bestRows, bestScore = nil, nil, math.huge
+    for cols = 2, count do
+        if count % cols == 0 then
+            local rows = count / cols
+            if rows >= 2 then
+                local cellW = sf.w / cols
+                local cellH = sf.h / rows
+                local score = math.abs(math.log(cellW / cellH))
+                if score < bestScore then
+                    bestScore = score
+                    bestCols, bestRows = cols, rows
+                end
+            end
+        end
+    end
+    if bestCols then return buildGrid(bestCols, bestRows, sf) end
+
+    local leftN = math.floor(count / 2)
+    local rightN = count - leftN
+    local halfW = sf.w / 2
+    local tiles = {}
+    local leftH = sf.h / leftN
+    for i = 0, leftN - 1 do
+        table.insert(tiles, hs.geometry.rect(sf.x, sf.y + i * leftH, halfW, leftH))
+    end
+    local rightH = sf.h / rightN
+    for i = 0, rightN - 1 do
+        table.insert(tiles, hs.geometry.rect(sf.x + halfW, sf.y + i * rightH, halfW, rightH))
+    end
+    return tiles
+end
+
+-- ─── Assign windows to nearest tile (by center) and resize ───
+local function assignToTiles(wins, tiles)
     local winCenters = {}
     for i, w in ipairs(wins) do
         local f = w:frame()
         winCenters[i] = { win = w, cx = f.x + f.w / 2, cy = f.y + f.h / 2 }
     end
-
     table.sort(winCenters, function(a, b)
-        local rowA = math.floor((a.cy - screenFrame.y) / cellH)
-        local rowB = math.floor((b.cy - screenFrame.y) / cellH)
-        if rowA ~= rowB then return rowA < rowB end
+        if math.abs(a.cy - b.cy) > 50 then return a.cy < b.cy end
         return a.cx < b.cx
     end)
 
-    local usedCells = {}
+    local used = {}
     local result = {}
     for _, wc in ipairs(winCenters) do
-        local bestCell, bestDist = nil, math.huge
-        for ci, cell in ipairs(cells) do
-            if not usedCells[ci] then
-                local dx = wc.cx - cell.cx
-                local dy = wc.cy - cell.cy
+        local bestIdx, bestDist = nil, math.huge
+        for i, t in ipairs(tiles) do
+            if not used[i] then
+                local dx = wc.cx - (t.x + t.w / 2)
+                local dy = wc.cy - (t.y + t.h / 2)
                 local dist = dx * dx + dy * dy
                 if dist < bestDist then
                     bestDist = dist
-                    bestCell = { idx = ci, col = cell.col, row = cell.row }
+                    bestIdx = i
                 end
             end
         end
-        if bestCell then
-            usedCells[bestCell.idx] = true
-            local newFrame = hs.geometry.rect(
-                screenFrame.x + bestCell.col * cellW,
-                screenFrame.y + bestCell.row * cellH,
-                cellW,
-                cellH
-            )
-            wc.win:setFrame(newFrame, 0)
-            result[wc.win:id()] = newFrame
+        if bestIdx then
+            used[bestIdx] = true
+            local t = tiles[bestIdx]
+            local frame = hs.geometry.rect(t.x, t.y, t.w, t.h)
+            wc.win:setFrame(frame, 0)
+            result[wc.win:id()] = frame
         end
     end
     return result
@@ -114,43 +135,30 @@ end
 -- ─── State: remember last snapped positions ───
 local lastSnap = nil
 
--- ─── Ctrl+Opt+T: Snap to nearest cell; shuffle if already snapped ───
+-- ─── Ctrl+Opt+T: Tile to fill screen; shuffle if already tiled ───
 hs.hotkey.bind({"ctrl", "alt"}, "T", function()
     local wins = windowsOnCurrentScreen()
     if #wins == 0 then
         hs.alert.show("No windows to tile")
         return
     end
-    local cols, rows = gridDims(#wins)
     local screenFrame = hs.screen.mainScreen():frame()
-    local cellW = screenFrame.w / cols
-    local cellH = screenFrame.h / rows
+    local tiles = computeTiles(#wins, screenFrame)
 
     if alreadySnapped(wins, lastSnap) then
-        -- Already snapped — randomly shuffle
-        local cells = {}
-        for r = 0, rows - 1 do
-            for c = 0, cols - 1 do
-                table.insert(cells, { col = c, row = r })
-            end
-        end
-        shuffle(cells)
+        local order = {}
+        for _, w in ipairs(wins) do table.insert(order, w) end
+        shuffle(order)
         lastSnap = {}
-        for i, w in ipairs(wins) do
-            local cell = cells[i]
-            local newFrame = hs.geometry.rect(
-                screenFrame.x + cell.col * cellW,
-                screenFrame.y + cell.row * cellH,
-                cellW,
-                cellH
-            )
-            w:setFrame(newFrame, 0)
-            lastSnap[w:id()] = newFrame
+        for i, w in ipairs(order) do
+            local t = tiles[i]
+            local frame = hs.geometry.rect(t.x, t.y, t.w, t.h)
+            w:setFrame(frame, 0)
+            lastSnap[w:id()] = frame
         end
         hs.alert.show("Shuffled " .. #wins .. " windows")
     else
-        -- Not snapped yet — snap to nearest cell
-        lastSnap = snapToGrid(wins, screenFrame, cols, rows)
+        lastSnap = assignToTiles(wins, tiles)
         hs.alert.show("Snapped " .. #wins .. " windows")
     end
 end)
@@ -167,7 +175,7 @@ hs.hotkey.bind({"ctrl", "alt"}, "Q", function()
         return
     end
     local screenFrame = hs.screen.mainScreen():frame()
-    snapToGrid(quad, screenFrame, 2, 2)
+    assignToTiles(quad, buildGrid(2, 2, screenFrame))
     hs.alert.show("Quad: " .. #quad .. " windows")
 end)
 
